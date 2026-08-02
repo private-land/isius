@@ -23,3 +23,6 @@ CLAUDE.md
 # Docs
 docs/superpowers
 docs/specs
+
+# Local agent design artifacts
+/.superpowers/
