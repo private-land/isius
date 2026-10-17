@@ -244,15 +244,13 @@ func probeQUICAttempt(ctx context.Context, dialer udpDialer, addr *net.UDPAddr) 
 func handleCheckQUIC(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 
-	mainTimeout := quicTimeout
-	if r.Header.Get("X-Timeout") != "" {
-		i, err := strconv.ParseInt(r.Header.Get("X-Timeout"), 10, 64)
-		if err != nil {
-			userErrorJSON(w, fmt.Errorf("could not parse X-Timeout: %v", err))
-			return
-		}
-		mainTimeout = time.Second * time.Duration(i)
+	mainTimeout, err := probeTimeout(r, quicTimeout)
+	if err != nil {
+		userErrorJSON(w, err)
+		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), mainTimeout)
+	defer cancel()
 
 	if vars["ip"] == "" {
 		userErrorJSON(w, fmt.Errorf("no IP Address Specified"))
@@ -268,16 +266,13 @@ func handleCheckQUIC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ip, err := parseIP(vars["ip"])
+	ip, err := parseIP(ctx, vars["ip"])
 	if err != nil {
 		userErrorJSON(w, fmt.Errorf("could not parse IP: %v", err))
 		return
 	}
 
 	udpAddr := &net.UDPAddr{IP: ip.IP, Port: port}
-
-	ctx, cancel := context.WithTimeout(r.Context(), mainTimeout)
-	defer cancel()
 
 	start := time.Now()
 	result := probeQUIC(ctx, realUDPDialer{}, udpAddr)

@@ -32,6 +32,10 @@ Help Options:
 
 `X-Timeout` is exist in request, isisu use it as timeout seconds to monitor.
 
+The value must be a positive integer that fits in a Go duration. Invalid
+values return HTTP 400 with code 3. The timeout includes DNS resolution and
+network operations; cancellation releases in-flight probe resources.
+
 ## {ip} parameter
 
 {ip} parameter can accept IPv4 Address, IPv6 Address and hostname string.
@@ -150,6 +154,10 @@ If vhost is not required, give host `-`.
 
 When error occured in request or could not get expected status code , isius return 500 Internal Server Error and code with 2.
 
+Each HTTP(S) probe opens a fresh target connection and closes it after the
+probe, including HTTP/2 connections. Truncated responses and response-body
+read errors return code 2 rather than a healthy result.
+
 ## QUIC
 
 `/check_quic/{ip}/{port:[0-9]+}`
@@ -188,4 +196,3 @@ catches the common GFW QUIC blocking patterns (wholesale UDP/443 drop,
 IP/port blocklist, long-header DPI). It cannot detect handshake-content
 selective blocking (where a censor decrypts the Initial packet and drops
 based on SNI / ALPN / version=v1) or QoS / throttling.
-

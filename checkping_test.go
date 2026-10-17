@@ -13,10 +13,38 @@ type fakePinger struct {
 	calls int32
 }
 
-func (f *fakePinger) Ping(_ *net.IPAddr, _ time.Duration) (time.Duration, error) {
+type cancelAwarePinger struct{}
+
+func (cancelAwarePinger) Ping(_ *net.IPAddr, _ time.Duration) (time.Duration, error) {
+	time.Sleep(250 * time.Millisecond)
+	return 0, context.DeadlineExceeded
+}
+
+func (cancelAwarePinger) PingContext(ctx context.Context, _ *net.IPAddr) (time.Duration, error) {
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+func TestProbePingCancelsInFlightAttempt(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	timer := time.AfterFunc(20*time.Millisecond, cancel)
+	defer timer.Stop()
+	start := time.Now()
+	probePing(ctx, cancelAwarePinger{}, &net.IPAddr{}, 1, 0, time.Second)
+	if elapsed := time.Since(start); elapsed > 150*time.Millisecond {
+		t.Fatalf("canceled probe retained in-flight ping for %v", elapsed)
+	}
+}
+
+func (f *fakePinger) PingContext(ctx context.Context, _ *net.IPAddr) (time.Duration, error) {
 	atomic.AddInt32(&f.calls, 1)
-	time.Sleep(f.delay)
-	return 10 * time.Millisecond, nil
+	select {
+	case <-time.After(f.delay):
+		return 10 * time.Millisecond, nil
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
 }
 
 // TestProbePingReturnsPromptlyOnCancel proves that probePing should not keep

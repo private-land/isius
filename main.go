@@ -9,6 +9,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"runtime"
@@ -60,11 +61,25 @@ func round(f float64) int64 {
 	return int64(math.Round(f)) - 1
 }
 
-func parseIP(ip string) (*net.IPAddr, error) {
-	if strings.Contains(ip, ":") {
-		return net.ResolveIPAddr("ip6", ip)
+func parseIP(ctx context.Context, ip string) (*net.IPAddr, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	return net.ResolveIPAddr("ip4", ip)
+	if address, err := netip.ParseAddr(ip); err == nil {
+		return &net.IPAddr{IP: net.IP(address.AsSlice()), Zone: address.Zone()}, nil
+	}
+	network := "ip4"
+	if strings.Contains(ip, ":") {
+		network = "ip6"
+	}
+	addresses, err := net.DefaultResolver.LookupIP(ctx, network, ip)
+	if err != nil {
+		return nil, err
+	}
+	if len(addresses) > 0 {
+		return &net.IPAddr{IP: addresses[0]}, nil
+	}
+	return nil, &net.DNSError{Err: "no suitable address", Name: ip, IsNotFound: true}
 }
 
 func outJSON(w http.ResponseWriter, code int, msg string, errors ...error) {

@@ -1,15 +1,17 @@
-VERSION=0.0.8
+VERSION=0.0.9
 LDFLAGS=-ldflags "-w -s -X main.version=${VERSION} "
 
 all: isius
 
 .PHONY: isius
 
-isius: main.go check*.go
-	go build $(LDFLAGS) -o isius  check*.go main.go
+isius:
+	go build $(LDFLAGS) -o isius .
 
-linux: main.go check*.go
-	GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o isius  check*.go main.go
+.PHONY: linux
+
+linux:
+	GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o isius .
 
 check:
 	go test ./...

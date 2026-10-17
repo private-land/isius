@@ -22,15 +22,13 @@ func newTCPDialer(mainTimeout time.Duration) *net.Dialer {
 func handleCheckTCP(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 
-	mainTimeout := monTimeout
-	if r.Header.Get("X-Timeout") != "" {
-		i, err := strconv.ParseInt(r.Header.Get("X-Timeout"), 10, 64)
-		if err != nil {
-			userErrorJSON(w, fmt.Errorf("could not parse X-Timeout: %v", err))
-			return
-		}
-		mainTimeout = time.Second * time.Duration(i)
+	mainTimeout, err := probeTimeout(r, monTimeout)
+	if err != nil {
+		userErrorJSON(w, err)
+		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), mainTimeout)
+	defer cancel()
 
 	if vars["ip"] == "" {
 		userErrorJSON(w, fmt.Errorf("no IP Address Specified"))
@@ -46,7 +44,7 @@ func handleCheckTCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ip, err := parseIP(vars["ip"])
+	ip, err := parseIP(ctx, vars["ip"])
 	if err != nil {
 		userErrorJSON(w, fmt.Errorf("could not parse IP: %v", err))
 		return
@@ -57,8 +55,6 @@ func handleCheckTCP(w http.ResponseWriter, r *http.Request) {
 	if strings.Contains(ip.String(), ":") {
 		network = "tcp6"
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), mainTimeout)
-	defer cancel()
 	dialer := newTCPDialer(mainTimeout)
 	start := time.Now()
 	conn, err := dialer.DialContext(ctx, network, host)

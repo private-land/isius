@@ -15,7 +15,7 @@ import (
 )
 
 type pinger interface {
-	Ping(destination *net.IPAddr, timeout time.Duration) (time.Duration, error)
+	PingContext(ctx context.Context, destination *net.IPAddr) (time.Duration, error)
 }
 
 type probeResult struct {
@@ -28,41 +28,39 @@ type probeResult struct {
 
 // probePing runs up to count pings against ip, sleeping interval between
 // attempts. It returns when either all pings finish or ctx is cancelled.
-// The worker goroutine always finishes before probePing returns, so callers
-// may safely close the pinger right after.
+// Each attempt honors cancellation before the caller closes the pinger.
 func probePing(ctx context.Context, p pinger, ip *net.IPAddr, count int, interval, timeout time.Duration) probeResult {
-	resultCh := make(chan probeResult, 1)
-	go func() {
-		var r probeResult
-		for i := range count {
-			if ctx.Err() != nil {
-				break
-			}
-			if i > 0 {
-				t := time.NewTimer(interval)
-				select {
-				case <-ctx.Done():
-					t.Stop()
-					resultCh <- r
-					return
-				case <-t.C:
-				}
-			}
-			rtt, err := p.Ping(ip, timeout)
-			if err != nil {
-				r.errs = append(r.errs, err)
-				r.failures++
-				continue
-			}
-			ms := float64(rtt.Nanoseconds()) / 1000.0 / 1000.0
-			r.rtts = append(r.rtts, ms)
-			r.totalRTT += ms
-			r.successes++
+	var r probeResult
+loop:
+	for i := range count {
+		if ctx.Err() != nil {
+			break
 		}
-		resultCh <- r
-	}()
-
-	r := <-resultCh
+		if i > 0 {
+			t := time.NewTimer(interval)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				break loop
+			case <-t.C:
+			}
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
+		rtt, err := p.PingContext(attemptCtx, ip)
+		cancel()
+		if err != nil {
+			r.errs = append(r.errs, err)
+			r.failures++
+			continue
+		}
+		ms := float64(rtt.Nanoseconds()) / 1000.0 / 1000.0
+		r.rtts = append(r.rtts, ms)
+		r.totalRTT += ms
+		r.successes++
+	}
 	if ctx.Err() != nil {
 		r.errs = append(r.errs, fmt.Errorf("reached timeout: %v", ctx.Err()))
 	}
@@ -72,15 +70,13 @@ func probePing(ctx context.Context, p pinger, ip *net.IPAddr, count int, interva
 func handleCheckPing(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 
-	mainTimeout := monTimeout
-	if r.Header.Get("X-Timeout") != "" {
-		i, err := strconv.ParseInt(r.Header.Get("X-Timeout"), 10, 64)
-		if err != nil {
-			userErrorJSON(w, fmt.Errorf("could not parse X-Timeout: %v", err))
-			return
-		}
-		mainTimeout = time.Second * time.Duration(i)
+	mainTimeout, err := probeTimeout(r, monTimeout)
+	if err != nil {
+		userErrorJSON(w, err)
+		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), mainTimeout)
+	defer cancel()
 
 	if vars["ip"] == "" {
 		userErrorJSON(w, fmt.Errorf("no IP Address Specified"))
@@ -117,7 +113,7 @@ func handleCheckPing(w http.ResponseWriter, r *http.Request) {
 		timeout = time.Millisecond * time.Duration(i)
 	}
 
-	ip, err := parseIP(vars["ip"])
+	ip, err := parseIP(ctx, vars["ip"])
 	if err != nil {
 		userErrorJSON(w, fmt.Errorf("could not parse IP: %v", err))
 		return
@@ -138,9 +134,6 @@ func handleCheckPing(w http.ResponseWriter, r *http.Request) {
 	}
 
 	defer p.Close()
-
-	ctx, cancel := context.WithTimeout(r.Context(), mainTimeout)
-	defer cancel()
 
 	result := probePing(ctx, p, ip, count, interval, timeout)
 

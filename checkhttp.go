@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -15,37 +14,39 @@ import (
 	"github.com/gorilla/mux"
 )
 
-func makeTransport(vhost string, timeout time.Duration) http.RoundTripper {
-	baseDialFunc := (&net.Dialer{
-		Timeout: timeout,
-	}).DialContext
+type probeConn struct {
+	net.Conn
+	stop func() bool
+}
 
-	dialFunc := baseDialFunc
-	tlsConfig := &tls.Config{
-		InsecureSkipVerify: true,
-	}
-	if vhost != "" {
-		servername, _, err := net.SplitHostPort(vhost)
-		if err != nil {
-			servername = vhost
-		}
-		tlsConfig = &tls.Config{
-			InsecureSkipVerify: true,
-			ServerName:         servername,
-		}
-	}
+func (c *probeConn) Close() error {
+	c.stop()
+	return c.Conn.Close()
+}
 
+func dialProbe(ctx context.Context, network, address string) (net.Conn, error) {
+	conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	// Transport detaches cancellation while dialing. Close the actual socket
+	// when the probe ends, including during TLS and proxy CONNECT handshakes.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	return &probeConn{Conn: conn, stop: stop}, nil
+}
+
+func makeTransport(ctx context.Context) *http.Transport {
 	return &http.Transport{
-		// inherited http.DefaultTransport
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           dialFunc,
-		IdleConnTimeout:       30 * time.Second,
-		TLSHandshakeTimeout:   timeout,
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: func(_ context.Context, network, address string) (net.Conn, error) {
+			return dialProbe(ctx, network, address)
+		},
 		ExpectContinueTimeout: 1 * time.Second,
-		// self-customized values
-		ResponseHeaderTimeout: timeout,
-		TLSClientConfig:       tlsConfig,
-		ForceAttemptHTTP2:     true,
+		// Every probe must establish a fresh target connection. The request
+		// context bounds DNS, dialing, TLS, headers, and response body reads.
+		DisableKeepAlives: true,
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+		ForceAttemptHTTP2: true,
 	}
 }
 
@@ -53,14 +54,10 @@ func makeHTTPCheckHandler(defaultUA string) func(w http.ResponseWriter, r *http.
 	return func(w http.ResponseWriter, r *http.Request) {
 		vars := mux.Vars(r)
 
-		mainTimeout := monTimeout
-		if r.Header.Get("X-Timeout") != "" {
-			i, err := strconv.ParseInt(r.Header.Get("X-Timeout"), 10, 64)
-			if err != nil {
-				userErrorJSON(w, fmt.Errorf("could not parse X-Timeout: %v", err))
-				return
-			}
-			mainTimeout = time.Second * time.Duration(i)
+		mainTimeout, err := probeTimeout(r, monTimeout)
+		if err != nil {
+			userErrorJSON(w, err)
+			return
 		}
 
 		if vars["port"] == "" {
@@ -103,16 +100,22 @@ func makeHTTPCheckHandler(defaultUA string) func(w http.ResponseWriter, r *http.
 			uri += "?" + r.URL.RawQuery
 		}
 
-		println(uri)
 		ctx, cancel := context.WithTimeout(r.Context(), mainTimeout)
 		defer cancel()
+		transport := makeTransport(ctx)
+		defer transport.CloseIdleConnections()
+		client := &http.Client{
+			Transport: transport,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 
-		var b bytes.Buffer
 		req, err := http.NewRequestWithContext(
 			ctx,
 			method,
 			uri,
-			&b,
+			nil,
 		)
 		if err != nil {
 			userErrorJSON(w, fmt.Errorf("failed create request: %v", err))
@@ -124,24 +127,21 @@ func makeHTTPCheckHandler(defaultUA string) func(w http.ResponseWriter, r *http.
 		}
 		req.Header.Set("User-Agent", ua)
 
-		transport := makeTransport(vars["host"], mainTimeout)
-		client := &http.Client{
-			Transport: transport,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
 		start := time.Now()
 		res, err := client.Do(req)
-		duration := time.Since(start)
 
 		if err != nil {
-			outJSON(w, CRITICAL, fmt.Sprintf("duration:%f", duration.Seconds()), err)
+			outJSON(w, CRITICAL, fmt.Sprintf("duration:%f", time.Since(start).Seconds()), err)
 			return
 		}
 
 		defer func() { _ = res.Body.Close() }()
-		_, _ = io.Copy(io.Discard, res.Body)
+		_, err = io.Copy(io.Discard, res.Body)
+		duration := time.Since(start)
+		if err != nil {
+			outJSON(w, CRITICAL, fmt.Sprintf("duration:%f", duration.Seconds()), err)
+			return
+		}
 		if res.StatusCode != expectedStatus {
 			outJSON(w, CRITICAL, fmt.Sprintf("duration:%f", duration.Seconds()), fmt.Errorf("status code %d not match %d", res.StatusCode, expectedStatus))
 			return
