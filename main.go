@@ -172,6 +172,7 @@ func _main() int {
 
 	m.Handle(mount+"/check_tcp/{ip}/{port:[0-9]+}", http.HandlerFunc(handleCheckTCP))
 	m.Handle(mount+"/check_quic/{ip}/{port:[0-9]+}", http.HandlerFunc(handleCheckQUIC))
+	m.Handle(mount+"/check_hy2/{ip}/{port:[0-9]+}", http.HandlerFunc(handleCheckHY2)).Methods(http.MethodPost)
 
 	m.Handle(mount+"/{http_scheme:check_https?}/{method:(?:GET|HEAD|get|head)}/{port:[0-9]+}/{status:[0-9][0-9][0-9]}", http.HandlerFunc(handleHTTPCheck))
 	m.Handle(mount+"/{http_scheme:check_https?}/{method:(?:GET|HEAD|get|head)}/{port:[0-9]+}/{status:[0-9][0-9][0-9]}/{host}", http.HandlerFunc(handleHTTPCheck))

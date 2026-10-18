@@ -165,8 +165,8 @@ read errors return code 2 rather than a healthy result.
 Sends up to 3 sequential QUIC long-header packets with a *grease* version
 (RFC 9000 §15) and waits for the RFC 9000 §6 Version Negotiation response.
 The probe short-circuits on the first valid VN response. No QUIC handshake,
-TLS, or SNI is performed, so any RFC-compliant QUIC server (HTTP/3, TUIC,
-Hysteria, Naive, ...) responds.
+TLS, or SNI is performed. Plain QUIC servers may respond; servers using
+packet obfuscation (such as Salamander) cannot be checked with this endpoint.
 
 Default `X-Timeout` is 3 seconds. Internal retry parameters are fixed:
 3 attempts, 800ms per-attempt deadline, 100ms inter-attempt gap. Per-attempt
@@ -189,10 +189,48 @@ The metric `success:M,attempts:N,duration:X.XXX` exposes how many of the
 attempts succeeded and how many ran. On full failure, isius returns 500 and
 code 2 with one error per failed attempt.
 
-**Semantics — important.** This is a *reachability* probe, not a *blockability*
-probe. Internal retries reduce false negatives caused by UDP packet loss
-(empirically 50%+ on jittery proxy paths drops to <15%), but the probe still
-catches the common GFW QUIC blocking patterns (wholesale UDP/443 drop,
-IP/port blocklist, long-header DPI). It cannot detect handshake-content
-selective blocking (where a censor decrypts the Initial packet and drops
-based on SNI / ALPN / version=v1) or QoS / throttling.
+**Semantics.** A valid response proves UDP/QUIC reachability from this
+vantage. No response can also result from packet loss, missing Version
+Negotiation support or packet obfuscation. This endpoint does not complete
+a TLS handshake or test SNI/ALPN compatibility. Use `check_hy2` for Hy2 nodes;
+a failed VN probe alone is not proof of censorship.
+
+## Hysteria2 reachability
+
+`POST /check_hy2/{ip}/{port}` performs a real QUIC v1 / TLS 1.3 handshake
+with ALPN `h3`, optionally wrapped in Salamander. This differs from
+`check_quic`, which only sends an unencrypted Version Negotiation trigger.
+Literal IPv4/IPv6 targets avoid DNS. Hostnames are resolved to IPv4 inside
+the same request deadline, supporting nodes without panel registrations.
+Resolution failures return code 3 and must not trigger IP rotation.
+
+```sh
+curl -H 'Content-Type: application/json' -H 'X-Timeout: 3' \
+  --data '{"server_name":"example.com","obfs_password":"example-secret"}' \
+  http://localhost:3000/check_hy2/192.0.2.1/443
+```
+
+Both JSON fields are optional. An empty `obfs_password` selects plain QUIC;
+a nonempty password must contain 4–1024 bytes. Requests are limited to 4096
+bytes. Secrets must be in the JSON body, never the URL; responses and access
+logs do not echo them. The normal API mount prefix also applies.
+
+The default deadline is 3 seconds; `X-Timeout` accepts a total budget of
+1–10 seconds. A separate 3-second handshake idle limit ends probes with no
+responses even when a larger total budget is supplied. QUIC handles
+retransmission within these limits. Up to 64 Hy2 probes run at once;
+excess requests immediately return HTTP 503 / code 3 rather than queue.
+
+- HTTP 200 / code 0: the handshake completed. No user credentials or proxy
+  traffic are required; self-signed certificates are accepted.
+- HTTP 500 / code 2: handshake deadline or target UDP reachability failure.
+- HTTP 400 / code 3: malformed or invalid probe configuration.
+- HTTP 500 / code 3: local detector, TLS/ALPN compatibility or cancellation error.
+- HTTP 503 / code 3: detector capacity exhausted.
+
+Code 2 is a failure from this vantage, not independent proof of censorship.
+A wrong but well-formed obfuscation password is indistinguishable from
+silently dropped packets; callers must use current node configuration.
+Existing installations must add this POST route to any reverse-proxy path
+allowlist before enabling Hy2 checks. Missing routes and other API errors
+must remain unknown and must not trigger IP rotation.
